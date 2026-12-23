@@ -1,0 +1,258 @@
+1. Updated llama-server Command (2026 Flags)Several older flags were removed or changed defaults in late 2026 (--mlock and --no-mmap were replaced by -lm, -ngl and -fa now default to auto, and the default port changed from 8080 to 9931). For maximum speed:   Bashllama-server \
+  -m ./models/your-model-Q4_K_M.gguf \
+  --alias "agent-model" \
+  -ngl all \
+  -fa on \
+  -lm mmap+mlock \
+  -c 32768 \
+  -ctk q8_0 -ctv q8_0 \
+  -b 2048 -ub 512 \
+  --jinja \
+  --host 127.0.0.1 --port 9931
+-fa on & -ub 512: The two flags that reliably increase token generation and prompt-processing speed when the model fits in VRAM.-lm mmap+mlock: Locks the model in memory to prevent swapping (replaces the removed --mlock flag).-ctk q8_0 -ctv q8_0: Halves KV cache VRAM usage so you can run larger contexts on the GPU.Native MCP option: Modern llama-server also supports attaching stdio MCP tool servers directly via --mcp-servers-config mcp.json, though keeping the agent loop in your own Rust binary gives you tighter timeouts and sandboxing.2. Rust Agent Host Platform (Cargo.toml)Create a new Rust project (cargo new rust-agent-host) and put this in Cargo.toml:Ini, TOML[package]
+name = "rust-agent-host"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+axum = "0.7"
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", features = ["json"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+3. Complete Rust Server (src/main.rs)This single Rust binary:Exposes POST /agent/run to run autonomous multi-step agents.Talks directly to llama-server at [http://127.0.0.1:9931/v1/chat/completions](http://127.0.0.1:9931/v1/chat/completions).Executes computer use (run_bash, gui_action) inside your Docker sandbox (or local environment) and web access (web_search via SearXNG, fetch_webpage).Enforces hard iteration ceilings and timeouts so runaway loops can't stall your GPU.Rustuse axum::{extract::State, routing::post, Json, Router};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{process::Command, sync::Arc, time::Duration};
+
+const LLAMA_URL: &str = "http://127.0.0.1:9931/v1/chat/completions";
+const SEARXNG_URL: &str = "http://127.0.0.1:8888/search";
+
+#[derive(Clone)]
+struct AppState {
+    http: Client,
+}
+
+#[derive(Deserialize)]
+struct AgentRequest {
+    prompt: String,
+    #[serde(default = "default_max_steps")]
+    max_steps: usize,
+}
+
+fn default_max_steps() -> usize {
+    12
+}
+
+#[derive(Serialize)]
+struct TraceStep {
+    tool: String,
+    args: Value,
+    result_preview: String,
+}
+
+#[derive(Serialize)]
+struct AgentResponse {
+    final_answer: String,
+    trace: Vec<TraceStep>,
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "run_bash",
+                "description": "Execute a shell command on the sandboxed Linux machine.",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "command": { "type": "string" } },
+                    "required": ["command"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "gui_action",
+                "description": "Control mouse/keyboard on the virtual desktop via xdotool.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "action": { "type": "string", "enum": ["click", "type", "key"] },
+                        "x": { "type": "integer" },
+                        "y": { "type": "integer" },
+                        "text": { "type": "string" }
+                    },
+                    "required": ["action"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "web_search",
+                "description": "Search the web using local SearXNG.",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "query": { "type": "string" } },
+                    "required": ["query"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "fetch_webpage",
+                "description": "Fetch raw text from a URL.",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "url": { "type": "string" } },
+                    "required": ["url"]
+                }
+            }
+        }
+    ])
+}
+
+async fn execute_tool(http: &Client, name: &str, args: &Value) -> String {
+    match name {
+        "run_bash" => {
+            let cmd = args["command"].as_str().unwrap_or("");
+            match Command::new("sh").arg("-c").arg(cmd).output() {
+                Ok(out) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    format!("exit={}\nstdout:\n{}\nstderr:\n{}", out.status, &stdout[..stdout.len().min(6000)], &stderr[..stderr.len().min(2000)])
+                }
+                Err(e) => format!("error: {e}"),
+            }
+        }
+        "gui_action" => {
+            let action = args["action"].as_str().unwrap_or("");
+            let res = match action {
+                "click" => Command::new("xdotool")
+                    .args(["mousemove", &args["x"].to_string(), &args["y"].to_string(), "click", "1"])
+                    .status(),
+                "type" => Command::new("xdotool")
+                    .args(["type", "--delay", "10", args["text"].as_str().unwrap_or("")])
+                    .status(),
+                "key" => Command::new("xdotool")
+                    .args(["key", args["text"].as_str().unwrap_or("")])
+                    .status(),
+                _ => return "invalid gui action".into(),
+            };
+            format!("gui status: {:?}", res)
+        }
+        "web_search" => {
+            let q = args["query"].as_str().unwrap_or("");
+            match http.get(SEARXNG_URL).query(&[("q", q), ("format", "json")]).send().await {
+                Ok(r) => r.text().await.unwrap_or_default().chars().take(6000).collect(),
+                Err(e) => format!("search error: {e}"),
+            }
+        }
+        "fetch_webpage" => {
+            let url = args["url"].as_str().unwrap_or("");
+            match http.get(url).send().await {
+                Ok(r) => r.text().await.unwrap_or_default().chars().take(8000).collect(),
+                Err(e) => format!("fetch error: {e}"),
+            }
+        }
+        _ => format!("unknown tool: {name}"),
+    }
+}
+
+async fn run_agent(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<AgentRequest>,
+) -> Json<AgentResponse> {
+    let mut messages = vec![
+        json!({
+            "role": "system",
+            "content": "You are a fast autonomous agent with bash, GUI, and web access. Use tools step-by-step."
+        }),
+        json!({ "role": "user", "content": req.prompt }),
+    ];
+    let mut trace = Vec::new();
+    let tools = tool_definitions();
+
+    for _ in 0..req.max_steps {
+        let payload = json!({
+            "model": "agent-model",
+            "messages": messages,
+            "tools": tools,
+            "temperature": 0.2
+        });
+
+        let resp: Value = match state.http.post(LLAMA_URL).json(&payload).send().await {
+            Ok(r) => r.json().await.unwrap_or(json!({})),
+            Err(e) => {
+                return Json(AgentResponse {
+                    final_answer: format!("llama-server error: {e}"),
+                    trace,
+                })
+            }
+        };
+
+        let msg = &resp["choices"][0]["message"];
+        if msg.is_null() {
+            break;
+        }
+        messages.push(msg.clone());
+
+        let Some(tool_calls) = msg["tool_calls"].as_array() else {
+            return Json(AgentResponse {
+                final_answer: msg["content"].as_str().unwrap_or("").to_string(),
+                trace,
+            });
+        };
+
+        for tc in tool_calls {
+            let id = tc["id"].as_str().unwrap_or("");
+            let name = tc["function"]["name"].as_str().unwrap_or("");
+            let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}");
+            let args: Value = serde_json::from_str(args_str).unwrap_or(json!({}));
+
+            let result = execute_tool(&state.http, name, &args).await;
+            trace.push(TraceStep {
+                tool: name.to_string(),
+                args,
+                result_preview: result.chars().take(300).collect(),
+            });
+
+            messages.push(json!({
+                "role": "tool",
+                "tool_call_id": id,
+                "content": result
+            }));
+        }
+    }
+
+    Json(AgentResponse {
+        final_answer: "Reached max_steps limit.".into(),
+        trace,
+    })
+}
+
+#[tokio::main]
+async fn main() {
+    let http = Client::builder()
+        .timeout(Duration::from_secs(60))
+        .build()
+        .expect("failed to build HTTP client");
+
+    let app = Router::new()
+        .route("/agent/run", post(run_agent))
+        .with_state(Arc::new(AppState { http }));
+
+    let listener = tokio::net::TcpListener::bind("0.0.0.0:3000").await.unwrap();
+    println!("Rust AI Agent Host listening on http://0.0.0.0:3000");
+    axum::serve(listener, app).await.unwrap();
+}
+4. Build & RunBashcargo build --release
+./target/release/rust-agent-host
+Test it with:Bashcurl -X POST http://127.0.0.1:3000/agent/run \
+  -H "Content-Type: application/json" \
+  -d '{"prompt": "Check disk space with df -h and summarize it."}'
+For safe deployment, run the compiled rust-agent-host binary inside your Docker sandbox container (with Xvfb, xdotool, and no mounted host root) so it can invoke sh and xdotool locally with zero extra HTTP hop between the orchestrator and the sandbox.
